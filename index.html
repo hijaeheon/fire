@@ -445,8 +445,8 @@ async function runSimulation(fireLat, fireLng) {
     return a.success ? -1 : 1;
   });
 
-  // 상위 4개만
-  const top4 = results.filter(r => r.success).slice(0, 4);
+  // 상위 5개만
+  const top4 = results.filter(r => r.success).slice(0, 5);
 
   // 출동 순서 저장
   lastUnitOrder = top4.map(r => STATION_TO_UNIT[r.station.name] || r.station.name);
