@@ -252,7 +252,7 @@ const STATION_TO_UNIT = {
   "목동119안전센터":   "목동대",
   "신월119안전센터":   "신월대",
   "화곡119안전센터":   "화곡대",
-  "강서소방서":        "강서대",
+  "강서소방서":        "등촌대",
   "신도림119안전센터": "신도림대",
   "당산119안전센터":   "당산대",
   "고척119안전센터":   "고척대",
@@ -261,11 +261,20 @@ const STATION_TO_UNIT = {
   "영등포119안전센터":   "영등포대", 
   "발산119안전센터":   "발산대", 
   "마곡119안전센터":   "마곡대", 
+  "양천119안전센터":   "양천대",
+  "등촌119안전센터":   "등촌대",
 };
+
+// 소방서(행정 관할서) 자체는 순위/결과 리스트에서 제외하고 119안전센터 이름만 표시한다.
+// 지령 편성이 소방서 이름으로 내려와도(예: URL의 stations 파라미터) 아래 별칭으로 치환해
+// 동일 건물의 119안전센터 이름으로 계산에는 계속 포함시킨다(엔진 자체를 놓치지 않기 위함).
+const STATION_ALIAS = { "양천소방서": "양천119안전센터", "강서소방서": "등촌119안전센터" };
+function isSafetyCenter(st) { return !st.name.endsWith('소방서'); }
 
 const ROUTE_COLORS = ["#f87171","#facc15","#4ade80","#38bdf8","#c084fc","#fb923c","#22d3ee","#a3e635","#f472b6","#818cf8"];
 let lastUnitOrder = [];
 let dispatchedStations = null; // null이면 전체 후보, 배열이면 그 센터명만 계산 (출동지령서 편성 기준 필터)
+let vehicleInfoByStation = {}; // { "센터명": ["구급차","탱크차", ...] } — 북마클릿에서 넘어온 실제 편성 차종 (센터별)
 
 /* ── 탭 전환 ── */
 let mapInitialized = false, kakaoMap = null;
@@ -333,9 +342,22 @@ function initKakaoMap() {
   const paramAddr = new URLSearchParams(window.location.search).get('addr');
   // URL 파라미터로 출동편성된 센터 목록을 받으면 시뮬레이션 후보를 그 센터들로만 제한
   // (예: ?stations=신정119안전센터,양천119안전센터 — 출동 지령 안 된 센터는 계산/표시에서 제외됨)
+  // 소방서 이름으로 넘어와도 STATION_ALIAS로 동일 건물의 119안전센터 이름으로 치환한다.
   const paramStations = new URLSearchParams(window.location.search).get('stations');
   if (paramStations !== null) {
-    dispatchedStations = paramStations.split(',').map(s => s.trim()).filter(Boolean);
+    dispatchedStations = paramStations.split(',').map(s => s.trim()).filter(Boolean).map(s => STATION_ALIAS[s] || s);
+  }
+  // URL 파라미터로 센터별 실제 편성 차종 정보를 받으면 저장 (펌프차 없는 센터는 결과 리스트에 부대명 대신 실제 차종 표시)
+  // 예: ?vinfo={"신정119안전센터":["구급차","탱크차"]}
+  const paramVinfo = new URLSearchParams(window.location.search).get('vinfo');
+  if (paramVinfo !== null) {
+    try {
+      const raw = JSON.parse(paramVinfo);
+      Object.keys(raw).forEach(k => {
+        const key = STATION_ALIAS[k] || k;
+        vehicleInfoByStation[key] = raw[k];
+      });
+    } catch (e) { /* 파싱 실패 시 무시하고 기존 부대명 표시로 폴백 */ }
   }
   if (paramAddr) {
     document.getElementById('addrInput').value = paramAddr;
@@ -405,7 +427,8 @@ async function runSimulation(fireLat, fireLng) {
   // 출동편성 목록 파라미터가 있으면 그 센터들만 후보로 사용.
   // 파라미터가 있는데 목록이 비어있으면(=펌프차 0대 편성) "출동편성 없음"으로 명확히 표시하고 계산 자체를 생략함.
   // 파라미터 자체가 없으면(북마클릿 없이 직접 연 경우 등) 기존처럼 전체 센터 대상으로 계산함.
-  let candidateStations = fireStations;
+  // 어떤 경우든 소방서(관할서) 이름 항목은 순위 후보에서 제외하고 119안전센터만 사용한다.
+  let candidateStations = fireStations.filter(isSafetyCenter);
   let filteredMode = false;
   let noDispatchedPump = false;
   if (dispatchedStations !== null) {
@@ -414,12 +437,12 @@ async function runSimulation(fireLat, fireLng) {
       noDispatchedPump = true;
       candidateStations = [];
     } else {
-      const filtered = fireStations.filter(st => dispatchedStations.indexOf(st.name) > -1);
+      const filtered = fireStations.filter(st => isSafetyCenter(st) && dispatchedStations.indexOf(st.name) > -1);
       if (filtered.length > 0) {
         candidateStations = filtered;
       } else {
-        // 이름이 하나도 안 맞으면(매칭 오류 가능성) 안전하게 전체로 폴백
-        candidateStations = fireStations;
+        // 이름이 하나도 안 맞으면(매칭 오류 가능성) 안전하게 전체로 폴백 (소방서는 계속 제외)
+        candidateStations = fireStations.filter(isSafetyCenter);
         filteredMode = false;
       }
     }
@@ -501,12 +524,20 @@ async function getRoute(station, fireLat, fireLng) {
 function appendRow(listEl, rank, name, min, km, color, isFirst) {
   const li = document.createElement('li');
   if (isFirst) li.classList.add('first-place');
-  const unitName = STATION_TO_UNIT[name] || '';
+  // 펌프차가 편성되어 있으면 기존처럼 부대명(예: 신정대)을 표시하고,
+  // 펌프차 없이 다른 차종(구급차/탱크차 등)만 편성되어 있으면 실제 편성 차종을 대신 표시한다.
+  const vTypes = vehicleInfoByStation[name];
+  let unitLabel;
+  if (vTypes && vTypes.length && vTypes.indexOf('펌프차') === -1) {
+    unitLabel = vTypes.join(', ');
+  } else {
+    unitLabel = STATION_TO_UNIT[name] || '';
+  }
   const badge = isFirst ? ' 🚨선착대' : '';
   li.innerHTML =
     '<span class="rank">' + (rank+1) + '</span>' +
     '<span class="dot" style="background:' + color + '"></span>' +
-    '<span class="name">' + name + (unitName ? ' <span style="color:#64748b;font-size:10px">(' + unitName + ')</span>' : '') + badge + '</span>' +
+    '<span class="name">' + name + (unitLabel ? ' <span style="color:#64748b;font-size:10px">(' + unitLabel + ')</span>' : '') + badge + '</span>' +
     '<span class="time">' + min + '분</span>' +
     '<span class="dist">' + km + 'km</span>';
   listEl.appendChild(li);
