@@ -217,9 +217,8 @@ html, body { width: 100%; height: 100%; font-family: "Apple SD Gothic Neo", "Pre
   <button class="navBtn" onclick="showPage('map')"><span class="ico">🗺️</span>작전도</button>
 </div>
 
-<script src="//dapi.kakao.com/v2/maps/sdk.js?appkey=ffc43362536e20c582bbe22378be755a&libraries=services"></script>
+<script src="//dapi.kakao.com/v2/maps/sdk.js?appkey=ffc43362536e20c582bbe22378be755a=services"></script>
 <script>
-const TMAP_APP_KEY = "mXn8SFrurRawB92zNjiIy4r9t3v4Xc377El5jQPh";
 
 const fireStations = [
   { name: "양천소방서",         lat: 37.5301485,  lng: 126.8724253  },
@@ -460,91 +459,102 @@ async function runSimulation(fireLat, fireLng) {
     return;
   }
 
-  const rawResults = await Promise.all(candidateStations.map(st => getRoute(st, fireLat, fireLng)));
 
-  // 이름이 같은 대(가상 지점 포함)는 가장 빠른 결과 하나만 사용
-  const results = dedupeByStationName(rawResults);
+  const mine = routeOverlays; // 새 위치를 찍으면 이전 계산은 버림
+  let distances, straight = false;
+  try {
+    distances = await getRoadDistances(candidateStations, fireLat, fireLng);
+  } catch (e) {
+    straight = true; // 서버 장애 시 직선거리로 대체
+    distances = candidateStations.map(st => getStraightDistance(st, fireLat, fireLng));
+  }
+  if (mine !== routeOverlays) return;
 
-  // 빠른 순 정렬
-  results.sort((a, b) => {
-    if (a.success && b.success) return a.totalTime - b.totalTime;
-    return a.success ? -1 : 1;
-  });
+  const seen = new Set();
+  const top5 = candidateStations
+    .map((station, i) => ({ station, distance: distances[i] }))
+    .filter(r => r.distance !== null)
+    .sort((a, b) => a.distance - b.distance)
+    .filter(r => !seen.has(r.station.name) && seen.add(r.station.name)) // 같은 이름은 가까운 것만
+    .slice(0, 5);
 
-  // 상위 5개만
-  const top4 = results.filter(r => r.success).slice(0, 5);
+  lastUnitOrder = top5.map(r => STATION_TO_UNIT[r.station.name] || r.station.name);
+  const firstKm = top5.length ? (top5[0].distance / 1000).toFixed(1) : null;
 
-  // 출동 순서 저장
-  lastUnitOrder = top4.map(r => STATION_TO_UNIT[r.station.name] || r.station.name);
-
-  // 최소 시간 (분 단위, 동률 처리)
-  const minMin = top4.length > 0 ? Math.round(top4[0].totalTime / 60) : null;
-
-  top4.forEach((r, rank) => {
+  top5.forEach((r, rank) => {
     const color = ROUTE_COLORS[rank % ROUTE_COLORS.length];
-    const poly = new kakao.maps.Polyline({
-      path: r.coords.map(c => new kakao.maps.LatLng(c[1], c[0])),
-      strokeWeight: 5, strokeColor: color, strokeOpacity: 0.85, strokeStyle: 'solid'
-    });
-    poly.setMap(kakaoMap); routeOverlays.push(poly);
-
-    const min = Math.max(1, Math.round(r.totalTime / 60));
-    const km = (r.totalDistance / 1000).toFixed(1);
-    const isFirst = (min === minMin); // 동률 포함 선착대
-
+    const km = (r.distance / 1000).toFixed(1);
     const badge = new kakao.maps.CustomOverlay({
       position: new kakao.maps.LatLng(r.station.lat, r.station.lng),
-      content: '<div class="eta-badge" style="background:' + color + '">' + min + '분</div>',
+      content: '<div class="eta-badge" style="background:' + color + '">' + km + 'km</div>',
       yAnchor: 3.4, map: kakaoMap
     });
     routeOverlays.push(badge);
-    appendRow(listEl, rank, r.station.name, min, km, color, isFirst);
+    appendRow(listEl, rank, r.station.name, km, color, km === firstKm);
   });
 
-  statusEl.textContent = lastUnitOrder.length ? '🚨 선착대: ' + lastUnitOrder[0] + (filteredMode ? ' (출동편성 기준)' : '') : '완료';
+  statusEl.textContent = !top5.length ? '경로를 찾지 못했습니다' :
+    '🚨 선착대: ' + lastUnitOrder[0] + (filteredMode ? ' (출동편성 기준)' : '') + (straight ? ' ⚠️직선거리' : '');
+
+  // 경로선 그리기 (공개 서버 제한: 1초에 1회)
+  for (let rank = 0; rank < top5.length; rank++) {
+    const st = top5[rank].station;
+    let coords = [[st.lng, st.lat], [fireLng, fireLat]];
+    if (!straight) {
+      await new Promise(done => setTimeout(done, 1100));
+      if (mine !== routeOverlays) return;
+      try {
+        const data = await osrmFetch('route', st.lng + ',' + st.lat + ';' + fireLng + ',' + fireLat, 'overview=full&geometries=geojson');
+        coords = data.routes[0].geometry.coordinates;
+      } catch (e) { continue; }
+      if (mine !== routeOverlays) return;
+    }
+    const poly = new kakao.maps.Polyline({
+      path: coords.map(c => new kakao.maps.LatLng(c[1], c[0])),
+      strokeWeight: 5, strokeColor: ROUTE_COLORS[rank % ROUTE_COLORS.length],
+      strokeOpacity: 0.85, strokeStyle: straight ? 'dash' : 'solid'
+    });
+    poly.setMap(kakaoMap); routeOverlays.push(poly);
+  }
 }
 
-async function getRoute(station, fireLat, fireLng) {
-  try {
-    const res = await fetch('https://apis.openapi.sk.com/tmap/routes?version=1&format=json', {
-      method: 'POST',
-      headers: { 'appKey': TMAP_APP_KEY, 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify({ startX: String(station.lng), startY: String(station.lat), endX: String(fireLng), endY: String(fireLat), reqCoordType: 'WGS84GEO', resCoordType: 'WGS84GEO', searchOption: '0' })
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
-    let coords = [], totalTime = 0, totalDistance = 0;
-    (data.features || []).forEach(f => {
-      if (f.geometry && f.geometry.type === 'LineString') coords = coords.concat(f.geometry.coordinates);
-      if (f.properties && f.properties.totalTime > totalTime) totalTime = f.properties.totalTime;
-      if (f.properties && f.properties.totalDistance > totalDistance) totalDistance = f.properties.totalDistance;
-    });
-    if (!coords.length) throw new Error('경로 없음');
-    return { success: true, station, coords, totalTime, totalDistance };
-  } catch (err) { return { success: false, station, error: err.message }; }
+async function osrmFetch(service, points, query) {
+  const res = await fetch('https://router.project-osrm.org/' + service + '/v1/driving/' + points + '?' + query);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  if (data.code !== 'Ok') throw new Error(data.code);
+  return data;
 }
 
-function appendRow(listEl, rank, name, min, km, color, isFirst) {
+// 모든 센터 → 화재 위치 거리(m)를 요청 한 번으로 계산
+async function getRoadDistances(stations, fireLat, fireLng) {
+  const points = stations.map(s => s.lng + ',' + s.lat).concat(fireLng + ',' + fireLat).join(';');
+  const sources = stations.map((s, i) => i).join(';');
+  const data = await osrmFetch('table', points, 'sources=' + sources + '&destinations=' + stations.length + '&annotations=distance');
+  return data.distances.map(row => row[0]);
+}
+
+function getStraightDistance(st, lat, lng) {
+  const rad = d => d * Math.PI / 180;
+  const a = Math.sin(rad(lat - st.lat) / 2) ** 2 +
+    Math.cos(rad(st.lat)) * Math.cos(rad(lat)) * Math.sin(rad(lng - st.lng) / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(a));
+}
+
+function appendRow(listEl, rank, name, km, color, isFirst) {
   const li = document.createElement('li');
   if (isFirst) li.classList.add('first-place');
-  // 펌프차가 편성되어 있으면 기존처럼 부대명(예: 신정대)을 표시하고,
-  // 펌프차 없이 다른 차종(구급차/탱크차 등)만 편성되어 있으면 실제 편성 차종을 대신 표시한다.
   const vTypes = vehicleInfoByStation[name];
-  let unitLabel;
-  if (vTypes && vTypes.length && vTypes.indexOf('펌프차') === -1) {
-    unitLabel = vTypes.join(', ');
-  } else {
-    unitLabel = STATION_TO_UNIT[name] || '';
-  }
-  const badge = isFirst ? ' 🚨선착대' : '';
+  const unitLabel = (vTypes && vTypes.length && vTypes.indexOf('펌프차') === -1)
+    ? vTypes.join(', ') : (STATION_TO_UNIT[name] || '');
   li.innerHTML =
     '<span class="rank">' + (rank+1) + '</span>' +
     '<span class="dot" style="background:' + color + '"></span>' +
-    '<span class="name">' + name + (unitLabel ? ' <span style="color:#64748b;font-size:10px">(' + unitLabel + ')</span>' : '') + badge + '</span>' +
-    '<span class="time">' + min + '분</span>' +
-    '<span class="dist">' + km + 'km</span>';
+    '<span class="name">' + name + (unitLabel ? ' <span style="color:#64748b;font-size:10px">(' + unitLabel + ')</span>' : '') + (isFirst ? ' 🚨선착대' : '') + '</span>' +
+    '<span class="time">' + km + 'km</span>';
   listEl.appendChild(li);
 }
+
 
 /* ── PAGE 2: 무전멘트 ── */
 const LS_KEY = 'fireRadioScripts_v1';
